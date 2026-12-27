@@ -1,5 +1,5 @@
 name: "Fermax MEET Local (eventos)"
-version: "0.1.0"
+version: "0.2.0"
 slug: "fermax_meet_local"
 description: "Servidor local de eventos para placas Fermax MEET (p. ej. MARINE): recibe en la LAN la pulsación del botón y la foto del visitante (puerto 9800, sin nube ni dongle) y lo lleva a Home Assistant (evento + instantánea + panel + API LAN)."
 url: "https://github.com/DIAZGZA/ha_addon_fermax_meet_local"
@@ -25,11 +25,13 @@ ports_description:
   8096/tcp: "API LAN para paneles externos (instantánea y estado)"
 options:
   event_name: "fermax_meet_call"
+  rfid_event_name: "fermax_meet_rfid"
   ringing_seconds: 5
   api_token: ""
   log_level: "info"
 schema:
   event_name: str
+  rfid_event_name: str
   ringing_seconds: int(1,60)
   api_token: str?
   log_level: "list(info|debug)"

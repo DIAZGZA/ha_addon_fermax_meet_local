@@ -20,6 +20,7 @@ import json
 import os
 import struct
 import time
+from urllib.parse import parse_qs
 
 from aiohttp import web, ClientSession, ClientTimeout
 
@@ -36,7 +37,9 @@ STATE = {
     "last_ip": None,
     "last_time": None,
     "has_image": False,
-    "history": [],          # últimos eventos
+    "history": [],          # últimos eventos de llamada (botón)
+    "access": [],           # últimos accesos: RFID / cara / alarma / puerta
+    "last_rfid": None,      # último paso de tarjeta
     "log": [],
 }
 
@@ -51,6 +54,7 @@ def load_options():
 
 OPTS = load_options()
 EVENT_NAME = str(OPTS.get("event_name") or "fermax_meet_call").strip()
+RFID_EVENT_NAME = str(OPTS.get("rfid_event_name") or "fermax_meet_rfid").strip()
 RINGING_SECONDS = int(OPTS.get("ringing_seconds") or 5)
 API_TOKEN = str(OPTS.get("api_token") or "").strip()
 LOG_LEVEL = str(OPTS.get("log_level") or "info")
@@ -69,12 +73,12 @@ def now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
-async def ha_fire_event(session, data):
+async def ha_fire_event(session, event_name, data):
     """Dispara un evento en Home Assistant por el proxy del Supervisor."""
     tok = os.environ.get("SUPERVISOR_TOKEN")
     if not tok:
         return
-    url = f"http://supervisor/core/api/events/{EVENT_NAME}"
+    url = f"http://supervisor/core/api/events/{event_name}"
     try:
         async with session.post(url, headers={"Authorization": f"Bearer {tok}"},
                                 json=data, timeout=ClientTimeout(total=10)) as r:
@@ -128,7 +132,7 @@ async def handle_push(reader, writer, session):
                 log("warn", f"no se pudo guardar la foto: {e}")
 
         _on_event(device, ip, got_image)
-        await ha_fire_event(session, {
+        await ha_fire_event(session, EVENT_NAME, {
             "ip": ip, "device": device, "has_image": got_image, "time": now_iso(),
         })
         # aviso tipo "timbre": ringing ON y luego OFF
@@ -164,6 +168,44 @@ async def _ring_off():
 
 
 # ---------------------------------------------------------------------------
+# Webhook de accesos (RFID / cara / alarma / puerta)
+# ---------------------------------------------------------------------------
+def _lc(d):
+    return {(k.lower() if isinstance(k, str) else k): v for k, v in d.items()}
+
+
+def _pick(d, keys):
+    for k in keys:
+        if k in d and str(d[k]).strip() != "":
+            return str(d[k]).strip()
+    return None
+
+
+async def collect_params(request):
+    """Reúne parámetros de la query y del cuerpo (JSON, form o x-www-form)."""
+    params = dict(request.query)
+    try:
+        if request.body_exists:
+            ctype = (request.headers.get("Content-Type") or "").lower()
+            if "json" in ctype:
+                body = await request.json()
+                if isinstance(body, dict):
+                    params.update({str(k): v for k, v in body.items()})
+            else:
+                post = await request.post()
+                if post:
+                    params.update({str(k): v for k, v in post.items()})
+                else:
+                    raw = await request.text()
+                    if raw and "=" in raw:
+                        for k, v in parse_qs(raw).items():
+                            params[k] = v[0] if v else ""
+    except Exception:
+        pass
+    return params
+
+
+# ---------------------------------------------------------------------------
 # Panel (ingress) + API LAN
 # ---------------------------------------------------------------------------
 PANEL = """<!doctype html><html lang=es><head><meta charset=utf-8>
@@ -185,7 +227,8 @@ PANEL = """<!doctype html><html lang=es><head><meta charset=utf-8>
 <div class=card><div id=st><small>—</small></div></div>
 <div class=card><h3>Último visitante</h3><img id=img alt="sin imagen todavía"
  src="" onerror="this.style.display='none'"></div>
-<div class=card><h3>Eventos</h3><div id=hist><small>sin eventos todavía</small></div></div>
+<div class=card><h3>Eventos (llamadas)</h3><div id=hist><small>sin eventos todavía</small></div></div>
+<div class=card><h3>Accesos / RFID</h3><div id=acc><small>sin accesos todavía</small></div></div>
 <div class=card><h3>Log</h3><pre id=log></pre></div>
 </div><script>
 function esc(s){return (s==null?'':String(s)).replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c];});}
@@ -200,6 +243,13 @@ async function tick(){
     return '<div class=ev><b>'+esc(h.device||'placa')+'</b> <small>'+esc(h.ip||'')+' · '+
       esc((h.time||'').replace('T',' '))+(h.image?' · 📷':'')+'</small></div>';}).join('')
     :'<small>sin eventos todavía</small>');
+  var ic={card:'💳',face:'🙂',alarm:'🚨',lock:'🔓',talk:'🎙️'};
+  document.getElementById('acc').innerHTML=(d.access&&d.access.length?d.access.map(function(a){
+    var who=a.card?('tarjeta '+esc(a.card)):(a.user?esc(a.user):esc(a.kind));
+    return '<div class=ev>'+(ic[a.kind]||'🔔')+' <b>'+who+'</b> <small>'+
+      (a.user&&a.card?(esc(a.user)+' · '):'')+(a.door?('puerta '+esc(a.door)+' · '):'')+
+      esc((a.time||'').replace('T',' '))+(a.ip?(' · '+esc(a.ip)):'')+'</small></div>';}).join('')
+    :'<small>sin accesos todavía</small>');
   document.getElementById('log').textContent=(d.log||[]).slice(0,60).join('\\n');
  }catch(e){}
 }
@@ -234,14 +284,55 @@ async def start_servers():
         return web.json_response({
             "ringing": STATE["ringing"], "device": STATE["last_device"],
             "ip": STATE["last_ip"], "time": STATE["last_time"],
-            "has_image": STATE["has_image"],
+            "has_image": STATE["has_image"], "last_rfid": STATE["last_rfid"],
         })
+
+    async def webhook(request):
+        """Recibe eventos de acceso (RFID/cara/alarma/puerta) del MMS o de la placa.
+
+        Acepta GET o POST, y los datos por query, JSON o formulario. El tipo de
+        evento se toma de la ruta (/card, /face, /alarm, /lock) o de un campo
+        (type/event/action). Se intenta extraer tarjeta/usuario/puerta/dispositivo
+        de los nombres de campo más habituales; el resto queda en `raw`.
+        """
+        if not authed(request):
+            return web.json_response({"error": "token"}, status=403)
+        params = await collect_params(request)
+        low = _lc(params)
+        seg = request.path.rstrip("/").rsplit("/", 1)[-1].lower()
+        kind = _pick(low, ["type", "event", "action", "evt"]) \
+            or (seg if seg in ("card", "face", "alarm", "lock", "talk", "access") else "evento")
+        kind = str(kind).lower()
+        card = _pick(low, ["card", "cardnumber", "card_number", "rfid", "tag", "code", "uid"])
+        user = _pick(low, ["user", "username", "name", "apt", "apartment", "unit"])
+        door = _pick(low, ["door", "relay", "lock", "output", "gate", "acc", "rele"])
+        device = _pick(low, ["mac", "device", "sn", "serial", "id", "dev"])
+        ip = request.remote
+        is_rfid = ("card" in kind) or (card is not None)
+        rec = {"time": now_iso(), "kind": kind, "card": card, "user": user,
+               "door": door, "device": device, "ip": ip, "raw": params}
+        STATE["access"].insert(0, rec)
+        del STATE["access"][100:]
+        if is_rfid:
+            STATE["last_rfid"] = rec
+        log("info", f"*** ACCESO/{kind.upper()} *** tarjeta={card or '-'} "
+                    f"usuario={user or '-'} puerta={door or '-'} ip={ip}")
+        log("debug", f"webhook datos: {params}")
+        ev = RFID_EVENT_NAME if is_rfid else (EVENT_NAME + "_event")
+        payload = {k: v for k, v in rec.items() if k != "raw"}
+        payload["raw"] = params
+        await ha_fire_event(session, ev, payload)
+        return web.json_response({"result": "ok", "kind": kind, "card": card})
 
     app.router.add_get("/", index)
     app.router.add_get("/status", status)
     app.router.add_get("/snapshot.jpg", snapshot)
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/snapshot.jpg", snapshot)
+    # webhook de accesos: acepta GET y POST en varias rutas
+    for path in ("/event", "/webhook", "/card", "/face", "/alarm", "/lock",
+                 "/api/event", "/api/webhook"):
+        app.router.add_route("*", path, webhook)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -260,7 +351,9 @@ async def start_servers():
     server = await asyncio.start_server(on_conn, "0.0.0.0", PORT_PUSH)
     log("info", f"Escuchando eventos de la placa en el puerto {PORT_PUSH} "
                 f"(pon esta IP como 'IP del software de gestión' en la placa)")
-    log("info", f"Evento de Home Assistant: {EVENT_NAME}")
+    log("info", f"Evento de Home Assistant (llamada): {EVENT_NAME}")
+    log("info", f"Webhook de accesos en el puerto {PORT_API}: POST/GET /event "
+                f"(RFID/cara/alarma/puerta) -> evento {RFID_EVENT_NAME}")
     async with server:
         await server.serve_forever()
 
